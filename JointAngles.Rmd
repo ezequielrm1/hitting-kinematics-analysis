@@ -1,0 +1,410 @@
+---
+title: "Baseball Swing Joint Angles: Foot Contact to Bat-Ball Contact"
+author: "Ezequiel Rosario Mateo"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+## Overview
+
+This notebook extracts, for each swing, the joint angle at foot contact (FC) and the extremes between FC and bat-ball contact (BC). It then time-normalizes each swing to 101 points (0-100% of FC to BC), averages swings within each player, and summarizes across players.
+
+**Data:** Driveline OpenBiomechanics Project, `joint_angles.csv` (baseball hitting).
+<https://github.com/drivelineresearch/openbiomechanics>
+
+The data are not included here. Download `joint_angles.csv` from the link above and place it in a `data/` folder next to this file (see `data/README.md`). Check the OBP repository for the current license before sharing anything derived from the data.
+
+| Abbreviation | Event | Definition |
+|---|---|---|
+| FC | Foot Contact | Lead foot reaches 10% of body weight |
+| WT | Weight Transfer | Lead foot reaches 100% of body weight |
+| BC | Bat-Ball Contact | Moment of bat-ball contact |
+
+**Reading the results:** `Ini` is the value at FC, `Max`/`Min` are the highest/lowest values in the FC-to-BC window, and `End` is the value at BC. `Max` alone hides joints whose angle falls during the swing, so look at `End` (and `End - Ini`) as well. Sign conventions follow the OBP definitions; confirm them in the OBP documentation before describing a change as flexion or extension.
+
+## Setup
+
+```{r setup}
+library(tidyverse)
+library(readr)
+library(knitr)
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+```
+
+## Configuration
+
+The data path is relative to this file. Nothing is written to disk. Set `do_figure <- FALSE` to skip figures and only produce the tables.
+
+```{r config}
+csv_path   <- "joint_angles.csv"
+n_points   <- 101    # points each swing is normalized to (0-100% of FC to BC)
+do_figure  <- TRUE   # TRUE = generate figures, FALSE = tables only
+if (!file.exists(csv_path)) {
+  stop("Data file not found at '", csv_path, "'. See data/README.md for how to download it.")
+}
+```
+
+## Helper functions
+
+```{r helpers}
+swing_events <- function(sw_data) {
+  t   <- sw_data$time
+  IC1 <- which.min(abs(t - sw_data$fp_10_time[1]))
+  IC2 <- which.min(abs(t - sw_data$fp_100_time[1]))
+  IC3 <- which.min(abs(t - sw_data$contact_time[1]))
+  list(IC1 = IC1, IC2 = IC2, IC3 = IC3)
+}
+
+joint_ang <- function(sw_data, joint, axis) {
+  sw_data[[paste0(joint, "_angle_", axis)]]
+}
+
+avg_swings <- function(signals, n_points = 101) {
+  x_new <- seq(0, 100, length.out = n_points)
+  mat   <- sapply(signals, function(sig) {
+    x_orig <- seq(0, 100, length.out = length(sig))
+    spline(x_orig, sig, xout = x_new)$y
+  })
+  list(avg = rowMeans(mat), sd = apply(mat, 1, sd))
+}
+
+add_event_lines <- function(p, IC1, IC2, IC3, sig_labels, sig_colors) {
+
+  event_labels <- c("FC = Foot Contact", "WT = Weight Transfer", "BC = Bat-Ball Contact")
+  event_colors <- c("FC = Foot Contact"     = "blue",
+                    "WT = Weight Transfer"  = "cyan4",
+                    "BC = Bat-Ball Contact" = "magenta4")
+
+  event_df <- data.frame(
+    xint  = c(IC1, IC2, IC3),
+    event = factor(event_labels, levels = event_labels)
+  )
+
+  all_labels <- c(sig_labels, event_labels)
+  all_colors <- c(setNames(sig_colors, sig_labels), event_colors)
+
+  p +
+    geom_vline(data = event_df,
+               aes(xintercept = xint, color = event),
+               linewidth = 0.8, linetype = "dashed",
+               show.legend = TRUE) +
+    scale_color_manual(
+      values = all_colors,
+      breaks = all_labels,
+      labels = all_labels,
+      guide  = guide_legend(
+        title        = NULL,
+        override.aes = list(
+          linetype  = c(rep("solid",  length(sig_labels)),
+                        rep("dashed", length(event_labels))),
+          linewidth = c(rep(1.0,      length(sig_labels)),
+                        rep(0.8,      length(event_labels)))
+        )
+      )
+    ) +
+    annotate("label", x = IC1, y = Inf, label = "FC", color = "blue",
+             vjust = 1.5, hjust = 0.5, size = 2.5, fontface = "bold",
+             fill = "white") +
+    annotate("label", x = IC2, y = Inf, label = "WT", color = "cyan4",
+             vjust = 3.8, hjust = 0.5, size = 2.5, fontface = "bold",
+             fill = "white") +
+    annotate("label", x = IC3, y = Inf, label = "BC", color = "magenta4",
+             vjust = 6.1, hjust = 0.5, size = 2.5, fontface = "bold",
+             fill = "white")
+}
+
+tema_base <- function() {
+  theme_classic() +
+    theme(
+      plot.title      = element_text(size = 10, face = "bold", hjust = 0.5),
+      axis.title      = element_text(size = 9),
+      legend.text     = element_text(size = 8),
+      legend.title    = element_text(size = 8, face = "bold"),
+      legend.position = "bottom"
+    )
+}
+```
+
+## Load data and select players and swings
+
+The first 10 players and up to 5 swings per player.
+
+```{r load}
+data_hitting <- read_csv(csv_path, show_col_types = FALSE)
+
+all_swings  <- unique(data_hitting$session_swing)
+get_player  <- function(sw) str_split(sw, "_")[[1]][1]
+all_players <- unique(sapply(all_swings, get_player))
+top10       <- all_players[1:10]
+
+selected_swings <- c()
+for (p in top10) {
+  ps <- all_swings[sapply(all_swings, get_player) == p]
+  selected_swings <- c(selected_swings, ps[1:min(5, length(ps))])
+}
+
+cat("Players:", length(top10), "| Swings:", length(selected_swings), "\n\n")
+```
+
+## I. Swing-by-swing processing
+
+Seven figures per swing and the initial/peak values for each signal. Figures are kept in memory (`figs_b1`); nothing is saved to disk.
+
+```{r b1}
+results_b1 <- data.frame()
+
+figs_b1 <- list()   # figures are kept in memory, nothing is saved to disk
+
+for (sw in selected_swings) {
+
+  sw_data <- data_hitting %>% filter(session_swing == sw)
+  ev      <- swing_events(sw_data)
+  IC1 <- ev$IC1; IC2 <- ev$IC2; IC3 <- ev$IC3
+  frames <- seq_len(nrow(sw_data))
+  figs_b1[[sw]] <- list()
+
+  get_ini_max <- function(sig) c(ini = sig[IC1], max = max(sig[IC1:IC3]))
+
+  pelvis_rot  <- joint_ang(sw_data, "pelvis",        "x")
+  torso_rot   <- joint_ang(sw_data, "torso",          "x")
+  xfactor     <- joint_ang(sw_data, "torso_pelvis",   "x")
+  lhip_flex   <- joint_ang(sw_data, "lead_hip",       "x")
+  rhip_flex   <- joint_ang(sw_data, "rear_hip",       "x")
+  lknee_flex  <- joint_ang(sw_data, "lead_knee",      "x")
+  rknee_flex  <- joint_ang(sw_data, "rear_knee",      "x")
+  lsh_flex    <- joint_ang(sw_data, "lead_shoulder",  "x")
+  rsh_flex    <- joint_ang(sw_data, "rear_shoulder",  "x")
+  lelbow_flex <- joint_ang(sw_data, "lead_elbow",     "x")
+  relbow_flex <- joint_ang(sw_data, "rear_elbow",     "x")
+  lwrist_flex <- joint_ang(sw_data, "lead_wrist",     "x")
+  rwrist_flex <- joint_ang(sw_data, "rear_wrist",     "x")
+  lankle_df   <- joint_ang(sw_data, "lead_ankle",     "x")
+  rankle_df   <- joint_ang(sw_data, "rear_ankle",     "x")
+
+  if (do_figure) {
+
+    make_fig <- function(signals_list, sig_labels, sig_colors, fig_title) {
+      df <- do.call(rbind, lapply(seq_along(signals_list), function(i) {
+        data.frame(frame = frames, angle = signals_list[[i]], signal = sig_labels[i])
+      }))
+      df$signal <- factor(df$signal, levels = sig_labels)
+
+      p <- ggplot(df, aes(x = frame, y = angle)) +
+        geom_line(aes(color = signal), linewidth = 1) +
+        labs(title = fig_title, x = "Time (frames)", y = "Joint Angle (degrees)") +
+        tema_base()
+
+      add_event_lines(p, IC1, IC2, IC3, sig_labels, sig_colors)
+    }
+
+    p1 <- make_fig(
+      list(pelvis_rot, torso_rot, xfactor),
+      c("Pelvis Rotation", "Torso Rotation", "X-Factor (Torso-Pelvis)"),
+      c("black", "green3", "red"),
+      "Trunk Rotational Angles During the Baseball Swing"
+    )
+    figs_b1[[sw]][["trunk"]] <- p1
+
+    p2 <- make_fig(
+      list(lhip_flex, rhip_flex),
+      c("Lead Hip Flexion", "Rear Hip Flexion"),
+      c("black", "green3"),
+      "Hip Flexion Angles During the Baseball Swing"
+    )
+    figs_b1[[sw]][["hip"]] <- p2
+
+    p3 <- make_fig(
+      list(lknee_flex, rknee_flex),
+      c("Lead Knee Flexion", "Rear Knee Flexion"),
+      c("black", "green3"),
+      "Knee Flexion Angles During the Baseball Swing"
+    )
+    figs_b1[[sw]][["knee"]] <- p3
+
+    p4 <- make_fig(
+      list(lsh_flex, rsh_flex),
+      c("Lead Shoulder Flexion", "Rear Shoulder Flexion"),
+      c("black", "green3"),
+      "Shoulder Flexion Angles During the Baseball Swing"
+    )
+    figs_b1[[sw]][["shoulder"]] <- p4
+
+    p5 <- make_fig(
+      list(lelbow_flex, relbow_flex),
+      c("Lead Elbow Flexion", "Rear Elbow Flexion"),
+      c("black", "green3"),
+      "Elbow Flexion Angles During the Baseball Swing"
+    )
+    figs_b1[[sw]][["elbow"]] <- p5
+
+    p6 <- make_fig(
+      list(lwrist_flex, rwrist_flex),
+      c("Lead Wrist Flexion", "Rear Wrist Flexion"),
+      c("black", "green3"),
+      "Wrist Flexion Angles During the Baseball Swing"
+    )
+    figs_b1[[sw]][["wrist"]] <- p6
+
+    p7 <- make_fig(
+      list(lankle_df, rankle_df),
+      c("Lead Ankle Dorsiflexion", "Rear Ankle Dorsiflexion"),
+      c("black", "green3"),
+      "Ankle Dorsiflexion Angles During the Baseball Swing"
+    )
+    figs_b1[[sw]][["ankle"]] <- p7
+
+  }
+
+  row <- data.frame(
+    SwingID           = sw,
+    IniPelvisRot      = get_ini_max(pelvis_rot)["ini"],   MaxPelvisRot      = get_ini_max(pelvis_rot)["max"],
+    IniTorsoRot       = get_ini_max(torso_rot)["ini"],    MaxTorsoRot       = get_ini_max(torso_rot)["max"],
+    IniXFactor        = get_ini_max(xfactor)["ini"],      MaxXFactor        = get_ini_max(xfactor)["max"],
+    IniLeadHipFlex    = get_ini_max(lhip_flex)["ini"],    MaxLeadHipFlex    = get_ini_max(lhip_flex)["max"],
+    IniRearHipFlex    = get_ini_max(rhip_flex)["ini"],    MaxRearHipFlex    = get_ini_max(rhip_flex)["max"],
+    IniLeadKneeFlex   = get_ini_max(lknee_flex)["ini"],   MaxLeadKneeFlex   = get_ini_max(lknee_flex)["max"],
+    IniRearKneeFlex   = get_ini_max(rknee_flex)["ini"],   MaxRearKneeFlex   = get_ini_max(rknee_flex)["max"],
+    IniLeadShFlex     = get_ini_max(lsh_flex)["ini"],     MaxLeadShFlex     = get_ini_max(lsh_flex)["max"],
+    IniRearShFlex     = get_ini_max(rsh_flex)["ini"],     MaxRearShFlex     = get_ini_max(rsh_flex)["max"],
+    IniLeadElbowFlex  = get_ini_max(lelbow_flex)["ini"],  MaxLeadElbowFlex  = get_ini_max(lelbow_flex)["max"],
+    IniRearElbowFlex  = get_ini_max(relbow_flex)["ini"],  MaxRearElbowFlex  = get_ini_max(relbow_flex)["max"],
+    IniLeadWristFlex  = get_ini_max(lwrist_flex)["ini"],  MaxLeadWristFlex  = get_ini_max(lwrist_flex)["max"],
+    IniRearWristFlex  = get_ini_max(rwrist_flex)["ini"],  MaxRearWristFlex  = get_ini_max(rwrist_flex)["max"],
+    IniLeadAnkleDF    = get_ini_max(lankle_df)["ini"],    MaxLeadAnkleDF    = get_ini_max(lankle_df)["max"],
+    IniRearAnkleDF    = get_ini_max(rankle_df)["ini"],    MaxRearAnkleDF    = get_ini_max(rankle_df)["max"]
+  )
+  results_b1 <- bind_rows(results_b1, row)
+  cat("Processed swing:", sw, "\n")
+}
+
+cat("\n=== B1 RESULTS (results_b1) ===\n")
+print(as_tibble(results_b1))
+
+if (do_figure) {
+  cat("\nShowing the 7 figures of the first swing. Others: figs_b1[[\"<swing id>\"]]\n")
+  for (f in figs_b1[[selected_swings[1]]]) print(f)
+}
+
+```
+
+## II. Player averages and group summary
+
+Each swing is cut from FC to BC, normalized to 101 points with spline interpolation, and averaged within player. `Ini`, `Max`, `End` and `Min` are taken from each player's average curve.
+
+```{r b2}
+joint_info <- list(
+  list(joint = "pelvis",        axis = "x", label = "PelvisRot",    title = "Pelvis Rotation"),
+  list(joint = "torso",         axis = "x", label = "TorsoRot",     title = "Torso Rotation"),
+  list(joint = "torso_pelvis",  axis = "x", label = "XFactor",      title = "X-Factor (Torso-Pelvis)"),
+  list(joint = "lead_hip",      axis = "x", label = "LeadHipFlex",  title = "Lead Hip Flexion"),
+  list(joint = "rear_hip",      axis = "x", label = "RearHipFlex",  title = "Rear Hip Flexion"),
+  list(joint = "lead_knee",     axis = "x", label = "LeadKneeFlex", title = "Lead Knee Flexion"),
+  list(joint = "rear_knee",     axis = "x", label = "RearKneeFlex", title = "Rear Knee Flexion"),
+  list(joint = "lead_shoulder", axis = "x", label = "LeadShFlex",   title = "Lead Shoulder Flexion"),
+  list(joint = "rear_shoulder", axis = "x", label = "RearShFlex",   title = "Rear Shoulder Flexion"),
+  list(joint = "lead_elbow",    axis = "x", label = "LeadElbowFlex",title = "Lead Elbow Flexion"),
+  list(joint = "rear_elbow",    axis = "x", label = "RearElbowFlex",title = "Rear Elbow Flexion"),
+  list(joint = "lead_wrist",    axis = "x", label = "LeadWristFlex",title = "Lead Wrist Flexion"),
+  list(joint = "rear_wrist",    axis = "x", label = "RearWristFlex",title = "Rear Wrist Flexion"),
+  list(joint = "lead_ankle",    axis = "x", label = "LeadAnkleDF",  title = "Lead Ankle Dorsiflexion"),
+  list(joint = "rear_ankle",    axis = "x", label = "RearAnkleDF",  title = "Rear Ankle Dorsiflexion")
+)
+
+x_norm         <- seq(0, 100, length.out = n_points)
+player_results <- data.frame()
+curves_list    <- setNames(vector("list", length(joint_info)),
+                           sapply(joint_info, `[[`, "label"))
+
+for (p in top10) {
+
+  player_swings <- selected_swings[sapply(selected_swings, get_player) == p]
+  player_row    <- data.frame(PlayerID = p)
+
+  for (jinfo in joint_info) {
+
+    signals <- lapply(player_swings, function(sw) {
+      sw_data <- data_hitting %>% filter(session_swing == sw)
+      ev      <- swing_events(sw_data)
+      sig     <- joint_ang(sw_data, jinfo$joint, jinfo$axis)
+      sig[ev$IC1:ev$IC3]
+    })
+
+    result <- avg_swings(signals, n_points)
+    player_row[[paste0("Ini", jinfo$label)]] <- result$avg[1]
+    player_row[[paste0("Max", jinfo$label)]] <- max(result$avg)
+    player_row[[paste0("End", jinfo$label)]] <- result$avg[n_points]
+    player_row[[paste0("Min", jinfo$label)]] <- min(result$avg)
+
+    curves_list[[jinfo$label]] <- c(
+      curves_list[[jinfo$label]],
+      list(data.frame(x = x_norm, angle = result$avg, player = p))
+    )
+  }
+
+  player_results <- bind_rows(player_results, player_row)
+  cat("Processed player:", p, "\n")
+}
+```
+
+Figures: one per signal with each player's curve, the group mean (black) and a +/-1 SD band (grey). Kept in (`figs_b2`).
+
+```{r b2-figs}
+if (do_figure) {
+
+  figs_b2 <- list()
+
+  for (jinfo in joint_info) {
+
+    df_curves <- do.call(rbind, curves_list[[jinfo$label]])
+
+    df_band <- df_curves %>%
+      group_by(x) %>%
+      summarise(mean_ang = mean(angle), sd_ang = sd(angle), .groups = "drop")
+
+    p_fig <- ggplot() +
+      geom_ribbon(data = df_band,
+                  aes(x = x, ymin = mean_ang - sd_ang, ymax = mean_ang + sd_ang),
+                  fill = "grey80", alpha = 0.6) +
+      geom_line(data = df_curves,
+                aes(x = x, y = angle, color = player),
+                linewidth = 0.6, alpha = 0.7) +
+      geom_line(data = df_band,
+                aes(x = x, y = mean_ang),
+                color = "black", linewidth = 1.3) +
+      labs(
+        title = paste0(jinfo$title, "  (FC \u2192 BC, Normalized)"),
+        x     = "% of Swing (FC to BC)",
+        y     = "Joint Angle (degrees)",
+        color = "Player"
+      ) +
+      tema_base() +
+      theme(legend.position = "right")
+
+    figs_b2[[jinfo$label]] <- p_fig
+    print(p_fig)
+  }
+}
+```
+
+## Group summary
+
+Mean and SD across the 10 players. The SD is the spread between players, not between swings.
+
+```{r summary}
+numeric_cols <- names(player_results)[names(player_results) != "PlayerID"]
+
+summary_b2 <- data.frame(
+  Variable = numeric_cols,
+  Mean     = sapply(numeric_cols, function(col) mean(player_results[[col]], na.rm = TRUE)),
+  SD       = sapply(numeric_cols, function(col) sd(player_results[[col]],   na.rm = TRUE)),
+  row.names = NULL
+)
+
+cat("\n=== GROUP SUMMARY ===\n")
+kable(summary_b2, digits = 1)
+```
+
+
