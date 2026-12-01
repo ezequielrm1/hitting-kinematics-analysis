@@ -37,7 +37,7 @@ Signals analyzed: pelvis rotation, torso rotation, X-factor (torso-pelvis separa
    ```
 2. Download `joint_angles.csv` from the OBP repository and place it in `data/`.
 3. Open `JointAngles.Rproj` in RStudio.
-4. Run `R/JointAngles.R`.
+4. Run `R/JointAngles.Rmd`.
 
 Set `do_figure <- FALSE` at the top of the script to skip figures and only produce the tables.
 
@@ -54,7 +54,7 @@ Everything is written to `output/`:
 
 ```
 .
-├── R/JointAngles.R
+├── R/JointAngles.Rmd
 ├── data/            (place joint_angles.csv here; not tracked)
 ├── output/          (generated results and figures)
 ├── JointAngles.Rproj
